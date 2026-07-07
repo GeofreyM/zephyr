@@ -21,6 +21,22 @@ LOG_MODULE_REGISTER(ucpd_stm32, CONFIG_USBC_LOG_LEVEL);
 
 #include "ucpd_stm32_priv.h"
 
+#ifdef CONFIG_USBC_TCPC_STM32_RX_DMA
+#include <stm32_ll_bus.h>
+#include <stm32_ll_dma.h>
+
+#define UCPD_RX_DMA_CHANNEL CONFIG_USBC_TCPC_STM32_RX_DMA_CHANNEL
+
+/* the GPDMA request line is hardcoded to UCPD1_RX */
+BUILD_ASSERT(DT_NUM_INST_STATUS_OKAY(st_stm32_ucpd) == 1,
+	     "UCPD RX DMA supports a single UCPD instance");
+
+/* RXNE is not unmasked when the payload is moved by DMA */
+#define UCPD_IMR_RX_INT_ENABLE (UCPD_IMR_RX_INT_MASK & ~UCPD_IMR_RXNEIE)
+#else
+#define UCPD_IMR_RX_INT_ENABLE UCPD_IMR_RX_INT_MASK
+#endif
+
 static void config_tcpc_irq(void);
 
 /**
@@ -88,6 +104,61 @@ static void ucpd_tx_data_byte(const struct device *dev)
 	LL_UCPD_WriteData(config->ucpd_port, data->ucpd_tx_active_buffer->data.msg[index]);
 }
 
+#ifdef CONFIG_USBC_TCPC_STM32_RX_DMA
+/* channel configuration, prepared once by ucpd_rx_dma_init() */
+static LL_DMA_InitTypeDef ucpd_rx_dma_cfg;
+
+/**
+ * @brief (Re)arms the RX DMA channel for the next message payload.
+ *
+ *        The channel is kept armed between messages so that payload bytes are
+ *        drained from RXDR to memory even when interrupt servicing is delayed:
+ *        this is what eliminates rx overruns. Called at init and from the ISR
+ *        after each RXMSGEND/RXOVR.
+ */
+static void ucpd_rx_dma_rearm(void)
+{
+	if (LL_DMA_IsEnabledChannel(GPDMA1, UCPD_RX_DMA_CHANNEL)) {
+		LL_DMA_SuspendChannel(GPDMA1, UCPD_RX_DMA_CHANNEL);
+		/* suspension of an idle channel is nearly immediate, bound the wait anyway */
+		for (int i = 0; i < 1000; i++) {
+			if (LL_DMA_IsActiveFlag_SUSP(GPDMA1, UCPD_RX_DMA_CHANNEL)) {
+				break;
+			}
+		}
+		LL_DMA_ResetChannel(GPDMA1, UCPD_RX_DMA_CHANNEL);
+		LL_DMA_ClearFlag_SUSP(GPDMA1, UCPD_RX_DMA_CHANNEL);
+	}
+	(void)LL_DMA_Init(GPDMA1, UCPD_RX_DMA_CHANNEL, &ucpd_rx_dma_cfg);
+	LL_DMA_EnableChannel(GPDMA1, UCPD_RX_DMA_CHANNEL);
+}
+
+/**
+ * @brief One time RX DMA setup, must run before the UCPD peripheral is
+ *        enabled (RXDMAEN lives in CFG1)
+ */
+static void ucpd_rx_dma_init(const struct device *dev)
+{
+	const struct tcpc_config *const config = dev->config;
+	struct tcpc_data *data = dev->data;
+
+	LL_AHB1_GRP1_EnableClock(LL_AHB1_GRP1_PERIPH_GPDMA1);
+
+	LL_DMA_StructInit(&ucpd_rx_dma_cfg);
+	ucpd_rx_dma_cfg.SrcAddress = (uint32_t)&config->ucpd_port->RXDR;
+	ucpd_rx_dma_cfg.DestAddress = (uint32_t)&data->ucpd_rx_buffer[PACKET_TYPE_SIZE];
+	ucpd_rx_dma_cfg.BlkDataLength = UCPD_BUF_LEN - PACKET_TYPE_SIZE;
+	ucpd_rx_dma_cfg.Direction = LL_DMA_DIRECTION_PERIPH_TO_MEMORY;
+	ucpd_rx_dma_cfg.Request = LL_GPDMA1_REQUEST_UCPD1_RX;
+	ucpd_rx_dma_cfg.SrcIncMode = LL_DMA_SRC_FIXED;
+	ucpd_rx_dma_cfg.DestIncMode = LL_DMA_DEST_INCREMENT;
+	ucpd_rx_dma_cfg.SrcDataWidth = LL_DMA_SRC_DATAWIDTH_BYTE;
+	ucpd_rx_dma_cfg.DestDataWidth = LL_DMA_DEST_DATAWIDTH_BYTE;
+
+	LL_UCPD_RxDMAEnable(config->ucpd_port);
+	ucpd_rx_dma_rearm();
+}
+#else
 /**
  * @brief Receives a data byte and store it in the RX data buffer
  */
@@ -101,6 +172,7 @@ static void ucpd_rx_data_byte(const struct device *dev)
 			LL_UCPD_ReadData(config->ucpd_port);
 	}
 }
+#endif /* CONFIG_USBC_TCPC_STM32_RX_DMA */
 
 /**
  * @brief Enables or Disables TX interrupts
@@ -490,7 +562,7 @@ static int ucpd_set_rx_enable(const struct device *dev, bool enable)
 	if (enable) {
 		/* Clear the RX alerts bits */
 		stm32_reg_write(&config->ucpd_port->ICR, UCPD_ICR_RX_INT_MASK);
-		stm32_reg_set_bits(&config->ucpd_port->IMR, UCPD_IMR_RX_INT_MASK);
+		stm32_reg_set_bits(&config->ucpd_port->IMR, UCPD_IMR_RX_INT_ENABLE);
 		stm32_reg_set_bits(&config->ucpd_port->CR, UCPD_CR_PHYRXEN);
 	} else {
 		stm32_reg_clear_bits(&config->ucpd_port->IMR, UCPD_IMR_RX_INT_MASK);
@@ -1141,19 +1213,36 @@ static void ucpd_isr(const struct device *dev_inst[])
 		data->ucpd_rx_byte_count = 2;
 		data->ucpd_rx_msg_active = true;
 	}
+#ifndef CONFIG_USBC_TCPC_STM32_RX_DMA
 	/* Check for byte received */
 	if (sr & UCPD_SR_RXNE) {
 		ucpd_rx_data_byte(dev);
 	}
+#endif
 	if ((sr & UCPD_SR_RXOVR)) {
 		/*Rx message overrun */
 		LOG_WRN("ucpd: rx message overrun");
 		data->ucpd_rx_msg_active = false;
+#ifdef CONFIG_USBC_TCPC_STM32_RX_DMA
+		/* cannot happen with an armed DMA channel: recover it anyway */
+		ucpd_rx_dma_rearm();
+#endif
 	}
 
 	/* Check for end of message */
 	if (sr & UCPD_SR_RXMSGEND) {
 		data->ucpd_rx_msg_active = false;
+#ifdef CONFIG_USBC_TCPC_STM32_RX_DMA
+		/* payload bytes were moved by DMA: get their count from the peripheral,
+		 * clamped in case of an illegally long message, then re-arm for the next
+		 * message (its first payload byte cannot arrive before the interframe gap
+		 * plus preamble and ordered set, tens of µs away)
+		 */
+		data->ucpd_rx_byte_count =
+			MIN(PACKET_TYPE_SIZE + LL_UCPD_ReadRxPaySize(config->ucpd_port),
+			    UCPD_BUF_LEN);
+		ucpd_rx_dma_rearm();
+#endif
 		/* Check for errors */
 		if (!(sr & UCPD_SR_RXERR)) {
 			enum pd_packet_type type;
@@ -1357,6 +1446,11 @@ static int ucpd_init(const struct device *dev)
 
 #if defined(STM32H5) || defined(STM32U5) || defined(STM32H7RS)
 		LL_UCPD_RxAnalogFilterEnable(config->ucpd_port);
+#endif
+
+#ifdef CONFIG_USBC_TCPC_STM32_RX_DMA
+		/* RXDMAEN is in CFG1: set it while UCPDEN is still 0 */
+		ucpd_rx_dma_init(dev);
 #endif
 
 		/* Enable UCPD port */
