@@ -15,4 +15,10 @@ endchoice
 config STM32_INT_FLASH_SECURE_BASE_ADDRESS
 	default 0x0c000000
 
+# The family-level default only covers the interrupts of enabled devicetree
+# nodes. Cover the whole STM32H533 vector table (last one is I3C2_ER, IRQ 132)
+# so that IRQ_CONNECT() also works for peripherals without an enabled node.
+config NUM_IRQS
+	default 133 if SOC_STM32H533XX
+
 endif # SOC_SERIES_STM32H5X
