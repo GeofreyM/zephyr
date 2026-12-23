@@ -1383,6 +1383,11 @@ static int ucpd_init(const struct device *dev)
 		LL_UCPD_ORDERSET_HARDRST;
 	stm32_reg_write(&config->ucpd_port->CFG1, cfg1);
 
+#ifdef UCPD_CFG2_RXAFILTEN
+	/* CFG2 can only be written while the UCPD port is disabled */
+	LL_UCPD_RxAnalogFilterEnable(config->ucpd_port);
+#endif
+
 	/* Enable UCPD port */
 	LL_UCPD_Enable(config->ucpd_port);
 
