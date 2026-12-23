@@ -11,3 +11,21 @@ config USBC_TCPC_STM32
 	help
 	  Enable USB-C TCPC support on the STM32 G0, G4, L5, and U5 family of
 	  processors.
+
+config USBC_TCPC_STM32_RX_DMA
+	bool "Receive USB PD messages with a GPDMA channel"
+	depends on USBC_TCPC_STM32 && SOC_SERIES_STM32H5X
+	select USE_STM32_LL_DMA
+	help
+	  Move USB PD message payload bytes from UCPD RXDR to memory with a
+	  GPDMA1 channel instead of per-byte RXNE interrupts. Eliminates rx
+	  message overruns when interrupt latency exceeds one PD byte time.
+
+config USBC_TCPC_STM32_RX_DMA_CHANNEL
+	int "GPDMA1 channel for UCPD RX"
+	depends on USBC_TCPC_STM32_RX_DMA
+	range 0 7
+	default 1
+	help
+	  GPDMA1 channel dedicated to UCPD RX. It must not be used by anything
+	  else in the application.
